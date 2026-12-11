@@ -18,6 +18,15 @@ ONT_COL_COV    = "column_10"  # Nvalid_cov
 ONT_COL_PCT    = "column_11"  # percent modified
 
 
+def scan_modkit_bed(path: str, **options) -> pl.LazyFrame:
+    """Use one-based BED column names regardless of the Polars version."""
+    return pl.scan_csv(
+        path, separator="\t", has_header=False,
+        with_column_names=lambda names: [f"column_{i}" for i in range(1, len(names) + 1)],
+        **options,
+    )
+
+
 def discover_ont_beds(path: str) -> Dict[str, str]:
     """
     Return dict of {tag: filepath} for ONT inputs.
@@ -94,12 +103,7 @@ def detect_modkit_separate_strands(bed_path: str) -> bool:
 
     Returns True if separate strands are present, else False.
     """
-    lf = pl.scan_csv(
-        bed_path,
-        separator="\t",
-        has_header=False,
-        infer_schema_length=200,
-    )
+    lf = scan_modkit_bed(bed_path, infer_schema_length=200)
 
     names = lf.collect_schema().names()
     if ONT_COL_STRAND not in names:
@@ -143,7 +147,7 @@ def fill_one_sample_ont(
         select_cols.append(ONT_COL_STRAND)
 
     lf = (
-        pl.scan_csv(bed_path, separator="\t", has_header=False)
+        scan_modkit_bed(bed_path)
           .select(select_cols)
           .filter(pl.col(ONT_COL_CHROM).is_in(allowed_chroms))
     )

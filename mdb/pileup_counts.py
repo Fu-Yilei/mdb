@@ -5,14 +5,14 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
-from mdb.ont_bed_parsing import discover_ont_beds
+from mdb.ont_bed_parsing import discover_ont_beds, scan_modkit_bed
 from mdb.pacbio_bed_parsing import discover_pacbio_beds
 from mdb.schema import MAX_READ_COUNT, SampleTrack, TrackKey, encode_percent
 
 
 def _count_scan(path, platform):
     if platform == "ont":
-        scan = pl.scan_csv(path, separator="\t", has_header=False, infer_schema=False)
+        scan = scan_modkit_bed(path, infer_schema=False)
         if "column_12" not in scan.collect_schema().names():
             raise ValueError(
                 f"{path}: --store-counts requires modkit N_mod (column 12) and N_valid_cov (column 10)"
