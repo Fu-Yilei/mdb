@@ -2,7 +2,6 @@
 
 import os
 import time
-from flask import logging
 import polars as pl
 import numpy as np
 from typing import Dict, List, Tuple, Optional, Callable

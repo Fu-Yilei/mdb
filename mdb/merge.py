@@ -2,22 +2,24 @@ from __future__ import annotations
 
 import glob
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from tqdm.auto import tqdm
 
 from mdb.create import load_index
-from mdb.schema import TrackKey, VALUE_MISSING
+from mdb.schema import TrackKey, VALUE_MISSING, VALUE_DENOMINATOR, pack_counts, unpack_counts
+from mdb.store_transaction import staged_store
 from mdb.storage import (
     append_view_columns,
     cohort_backend,
     create_cohort_store,
     create_view_store,
     encode_cohort_dense,
-    list_tracks,
+    paired_count_writer,
     load_cohort_index,
     load_cohort_manifest,
     load_track_manifest,
@@ -34,6 +36,8 @@ class ColumnEntry:
     platform: str
     source_path: str
     input_tag: str
+    sources: tuple[tuple[TrackKey, ...], ...]
+    count_source: str | None
 
 
 def _normalize_backend(value: str | None) -> str:
@@ -66,13 +70,6 @@ def _configure_zarr_threads(zarr_config: dict[str, Any], backend: str) -> None:
     blosc.set_nthreads(int(zarr_config["codec_threads"]))
 
 
-def _ordered_payload(row_ids: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if row_ids.shape[0] < 2 or np.all(row_ids[1:] >= row_ids[:-1]):
-        return row_ids, values
-    order = np.argsort(row_ids, kind="stable")
-    return row_ids[order], values[order]
-
-
 def _expand_inputs(inputs: list[str]) -> list[str]:
     expanded: list[str] = []
     for item in inputs:
@@ -87,476 +84,279 @@ def _expand_inputs(inputs: list[str]) -> list[str]:
     return out
 
 
-def _modifiedc_track_names(bundle_path: str) -> list[TrackKey]:
-    raw = list_tracks(bundle_path)
-    pairs = sorted({(key.haplotype, key.strand) for key in raw if key.assay in {"5mC", "5hmC"}})
-    return [TrackKey(assay="modifiedC", haplotype=hap, strand=strand) for hap, strand in pairs]
-
-
-def _collect_track_entries(bundle_paths: list[str], modifiedc: bool) -> tuple[str, dict[TrackKey, list[ColumnEntry]]]:
-    index_path = None
-    track_entries: dict[TrackKey, list[ColumnEntry]] = {}
-    for bundle_path in bundle_paths:
-        manifest = sample_manifest(bundle_path)
-        sample_id = str(manifest["sample_id"])
-        platform = str(manifest["platform"])
-        bundle_index_path = str(manifest["index_path"])
-        if index_path is None:
-            index_path = bundle_index_path
-        elif bundle_index_path != index_path:
-            raise ValueError(f"All sample bundles must use the same index path. Saw {bundle_index_path} and {index_path}.")
-
-        track_names = _modifiedc_track_names(bundle_path) if modifiedc else list_tracks(bundle_path)
-        for key in track_names:
-            if modifiedc:
-                input_tag = key.haplotype
-                source_path = bundle_path
-            else:
-                meta = load_track_manifest(bundle_path, key)
-                input_tag = str(meta["input_tag"])
-                source_path = str(meta["source_path"])
-            track_entries.setdefault(key, []).append(
-                ColumnEntry(
-                    sample_id=sample_id,
-                    bundle_path=bundle_path,
-                    platform=platform,
-                    source_path=source_path,
-                    input_tag=input_tag,
-                )
-            )
-    if index_path is None:
-        raise RuntimeError("No input bundles were supplied.")
-    return index_path, track_entries
-
-
-def _validate_unique_sample_ids(track_entries: dict[TrackKey, list[ColumnEntry]]) -> None:
-    for key, entries in track_entries.items():
-        sample_ids = [entry.sample_id for entry in entries]
-        dup = sorted({sample_id for sample_id in sample_ids if sample_ids.count(sample_id) > 1})
-        if dup:
-            raise ValueError(f"View {key.name()} has duplicate sample ids: {', '.join(dup)}")
-
-
-def _combine_modifiedc_dense(values_a: np.ndarray | None, values_b: np.ndarray | None) -> np.ndarray | None:
-    if values_a is None and values_b is None:
-        return None
-    if values_a is None:
-        return np.asarray(values_b, dtype=np.uint16).copy()
-    if values_b is None:
-        return np.asarray(values_a, dtype=np.uint16).copy()
-
-    out = np.asarray(values_a, dtype=np.uint16).copy()
-    values_b = np.asarray(values_b, dtype=np.uint16)
-    mask_a = out != VALUE_MISSING
-    mask_b = values_b != VALUE_MISSING
-    only_b = ~mask_a & mask_b
-    both = mask_a & mask_b
-    out[only_b] = values_b[only_b]
-    if np.any(both):
-        summed = out[both].astype(np.uint32) + values_b[both].astype(np.uint32)
-        out[both] = np.minimum(summed, np.uint32(100 * 100)).astype(np.uint16, copy=False)
-    return out
-
-
-def _dense_chrom_values_for_bundle(bundle_path: str, key: TrackKey, modifiedc: bool) -> dict[str, np.ndarray]:
-    if modifiedc:
-        readers = []
-        try:
-            for assay in ("5mC", "5hmC"):
-                source_key = TrackKey(assay=assay, haplotype=key.haplotype, strand=key.strand)
-                try:
-                    readers.append(read_track(bundle_path, source_key))
-                except FileNotFoundError:
-                    continue
-            if not readers:
-                raise KeyError(f"No source tracks found to build {key.name()} from {bundle_path}")
-            out: dict[str, np.ndarray] = {}
-            chroms_present = sorted({chrom for reader in readers for chrom in reader.chroms_present})
-            for chrom in chroms_present:
-                combined = None
-                for reader in readers:
-                    if chrom not in reader.chroms_present:
-                        continue
-                    combined = _combine_modifiedc_dense(combined, reader.chrom_values(chrom))
-                if combined is not None and np.any(combined != VALUE_MISSING):
-                    out[chrom] = encode_cohort_dense(combined)
-            return out
-        finally:
-            for reader in readers:
-                reader.close()
-
-    track = read_track(bundle_path, key)
-    try:
-        out = {}
-        for chrom in track.chroms_present:
-            values = track.chrom_values(chrom)
-            if np.any(values != VALUE_MISSING):
-                out[chrom] = encode_cohort_dense(values)
-        return out
-    finally:
-        track.close()
-
-
-def _write_view_columns(writer, entries: list[ColumnEntry], key: TrackKey, modifiedc: bool) -> None:
-    for col_idx, entry in tqdm(
-        enumerate(entries),
-        total=len(entries),
-        desc=f"Writing {key.name()}",
-        leave=False,
-    ):
-        for chrom, values in _dense_chrom_values_for_bundle(entry.bundle_path, key, modifiedc).items():
-            writer.write_dense_chrom(chrom, col_idx, values)
-    writer.flush()
-
-
-def _encode_dense_slice(values: np.ndarray) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.uint16)
-    out = np.zeros(arr.shape, dtype=np.uint16)
-    mask = arr != VALUE_MISSING
-    out[mask] = (arr[mask].astype(np.uint32) + np.uint32(1)).astype(np.uint16, copy=False)
-    return out
-
-
-def _load_bundle_readers(bundle_path: str, key: TrackKey, modifiedc: bool):
-    if not modifiedc:
-        return [read_track(bundle_path, key)]
-    readers = []
-    for assay in ("5mC", "5hmC"):
-        source_key = TrackKey(assay=assay, haplotype=key.haplotype, strand=key.strand)
-        try:
-            readers.append(read_track(bundle_path, source_key))
-        except FileNotFoundError:
+def _sample_views(keys, mode, modifiedc):
+    """Resolve native versus pooled haplotypes for this sample before joining cohort columns."""
+    groups = {}
+    for source in keys:
+        if modifiedc and source.assay not in {"5mC", "5hmC"}:
             continue
-    return readers
+        assay = "modifiedC" if modifiedc else source.assay
+        haps = groups.setdefault((assay, source.strand), {})
+        haps.setdefault(source.haplotype, []).append(source)
+    views = {}
+    for (assay, strand), haps in groups.items():
+        for hap, sources in haps.items():
+            if mode != "combined-only" or hap == "combined":
+                views[TrackKey(assay, hap, strand)] = (tuple(sources),)
+        if mode != "as-is" and "combined" not in haps:
+            phased = tuple(tuple(haps[h]) for h in ("hp1", "hp2") if h in haps)
+            if phased:
+                views[TrackKey(assay, "combined", strand)] = phased
+    return views
 
 
-def _write_view_blocks(writer, entries: list[ColumnEntry], key: TrackKey, modifiedc: bool, chrom_rows: dict[str, int], row_chunk: int) -> None:
-    block_size = int(writer.block_size)
-    for block_start in tqdm(range(0, len(entries), block_size), desc=f"Writing {key.name()} blocks", leave=False):
-        block_entries = entries[block_start : block_start + block_size]
-        reader_groups = []
-        try:
-            for entry in block_entries:
-                readers = _load_bundle_readers(entry.bundle_path, key, modifiedc)
-                reader_groups.append(readers)
-            for chrom, chrom_len in chrom_rows.items():
-                for row_lo in range(0, chrom_len, row_chunk):
-                    row_hi = min(row_lo + row_chunk, chrom_len)
-                    slab = np.zeros((row_hi - row_lo, len(block_entries)), dtype=np.uint16)
-                    for local_col, readers in enumerate(reader_groups):
-                        if not readers:
-                            continue
-                        combined = None
-                        for reader in readers:
-                            if chrom not in reader.chroms_present:
-                                continue
-                            chrom_vals = np.asarray(reader.chrom_values(chrom)[row_lo:row_hi], dtype=np.uint16)
-                            if combined is None:
-                                combined = chrom_vals.copy()
-                            else:
-                                mask_a = combined != VALUE_MISSING
-                                mask_b = chrom_vals != VALUE_MISSING
-                                only_b = ~mask_a & mask_b
-                                both = mask_a & mask_b
-                                combined[only_b] = chrom_vals[only_b]
-                                if np.any(both):
-                                    summed = combined[both].astype(np.uint32) + chrom_vals[both].astype(np.uint32)
-                                    combined[both] = np.minimum(summed, np.uint32(100 * 100)).astype(np.uint16, copy=False)
-                        if combined is not None:
-                            slab[:, local_col] = _encode_dense_slice(combined)
-                    writer.write_dense_chrom_block(
-                        chrom,
-                        row_lo,
-                        row_hi,
-                        block_start,
-                        block_start + len(block_entries),
-                        slab,
+def _collect_track_entries(paths, mode, modifiedc):
+    index_path = None
+    paired = None
+    entries = {}
+    for path in paths:
+        manifest = sample_manifest(path)
+        sample = manifest["sample_id"]
+        has_counts = bool(manifest.get("count_encoding"))
+        if paired is not None and has_counts != paired:
+            raise ValueError(f"Sample {sample}: cannot mix count-enabled and call-only bundles in one cohort")
+        paired = has_counts
+        if index_path is not None and index_path != manifest["index_path"]:
+            raise ValueError("All sample bundles must use the same index path")
+        index_path = manifest["index_path"]
+        meta = {key: load_track_manifest(path, key) for key in map(TrackKey.from_name, manifest["tracks"])}
+        for key, groups in _sample_views(meta, mode, modifiedc).items():
+            sources = [src for group in groups for src in group]
+            phased = sorted({src.haplotype for src in sources if src.haplotype != key.haplotype})
+            if phased and not paired:
+                raise ValueError(
+                    f"Sample {sample}: synthesizing {key.name()} requires paired read counts. "
+                    "Re-import the source pileup with --store-counts."
+                )
+            if phased:
+                tag = "phased-only:" + "+".join(phased)
+            else:
+                tag = key.haplotype if modifiedc else meta[sources[0]]["input_tag"]
+            source = (
+                path
+                if modifiedc and not paired
+                else " | ".join(dict.fromkeys(meta[src]["source_path"] for src in sources))
+            )
+            count_source = (
+                " + ".join(sorted({meta[src]["count_source"] for src in sources})) if paired else None
+            )
+            entry = ColumnEntry(sample, path, manifest["platform"], source, tag, tuple(groups), count_source)
+            entries.setdefault(key, []).append(entry)
+    for key, columns in entries.items():
+        ids = [e.sample_id for e in columns]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"View {key.name()} has duplicate sample ids")
+    return index_path, entries, paired
+
+
+def _calls_from_counts(packed):
+    x, n = unpack_counts(packed)
+    calls = np.full(packed.shape, VALUE_MISSING, np.uint16)
+    present = n > 0
+    calls[present] = np.rint(x[present].astype(np.float64) * VALUE_DENOMINATOR / n[present]).astype(np.uint16)
+    return calls
+
+
+def _combine_counts(left, right, *, same_reads):
+    if left is None:
+        return right
+    ax, an = unpack_counts(left)
+    bx, bn = unpack_counts(right)
+    if same_reads:
+        if np.any((an > 0) & (bn > 0) & (an != bn)):
+            raise ValueError(
+                "Cannot combine modification counts with different valid coverage at the same CpG"
+            )
+        depth = np.maximum(an, bn)
+    else:
+        depth = an.astype(np.uint64) + bn
+    return pack_counts(ax.astype(np.uint64) + bx, depth)
+
+
+def _column_chunk(groups, key, chrom, lo, hi, paired):
+    pooled = groups[0][0].key.haplotype != key.haplotype
+    counts = None
+    for group in groups:
+        hap_calls, hap_counts = None, None
+        for reader in group:
+            if chrom not in reader.chroms_present:
+                continue
+            native = reader.chrom_values(chrom)[lo:hi]
+            if paired:
+                raw = reader.chrom_counts(chrom)[lo:hi]
+                if not np.array_equal(raw != 0, native != VALUE_MISSING):
+                    raise ValueError(
+                        f"Call/count mask mismatch in {reader.path}, {reader.key.name()}, {chrom}"
                     )
-        finally:
-            for readers in reader_groups:
-                for reader in readers:
-                    reader.close()
-    writer.flush()
+                # Modification classes within a haplotype share the same valid reads.
+                hap_counts = _combine_counts(hap_counts, raw, same_reads=True)
+            if hap_calls is None:
+                hap_calls = native
+            elif paired:
+                hap_calls = _calls_from_counts(hap_counts)
+            else:
+                present = hap_calls != VALUE_MISSING
+                both = present & (native != VALUE_MISSING)
+                hap_calls = np.where(present, hap_calls, native)
+                hap_calls[both] = np.minimum(hap_calls[both].astype(np.uint32) + native[both], 10000)
+        if not pooled:
+            return hap_calls, hap_counts
+        if hap_counts is not None:
+            counts = _combine_counts(counts, hap_counts, same_reads=False)
+    return (_calls_from_counts(counts), counts) if counts is not None else (None, None)
 
 
-def _build_view_store(task: tuple[str, str, list[ColumnEntry], bool, list[str], np.ndarray, int, int, str, dict[str, Any]]) -> str:
-    output_path, key_name, entries, modifiedc, chroms, chrom_offsets, n_rows, block_size, backend, zarr_config = task
-    key = TrackKey.from_name(key_name)
-    writer = create_view_store(
-        output_path,
-        key=key,
-        chroms=chroms,
-        chrom_offsets=chrom_offsets,
-        n_rows=n_rows,
+def _write_view(path, key, entries, chroms, offsets, n_rows, block_size, row_chunk, append=False):
+    paired = entries[0].count_source is not None
+    metadata = dict(
         sample_ids=[e.sample_id for e in entries],
         bundle_paths=[e.bundle_path for e in entries],
         platforms=[e.platform for e in entries],
         source_paths=[e.source_path for e in entries],
         input_tags=[e.input_tag for e in entries],
-        block_size=block_size,
+        count_sources=[e.count_source for e in entries] if paired else None,
     )
-    try:
-        if backend == "zarr":
-            chrom_ends = np.asarray(
-                [int(chrom_offsets[i + 1]) if i + 1 < len(chrom_offsets) else int(n_rows) for i in range(len(chroms))],
-                dtype=np.int64,
-            )
-            chrom_rows = {
-                chrom: int(chrom_end - chrom_start)
-                for chrom, chrom_start, chrom_end in zip(chroms, chrom_offsets, chrom_ends, strict=False)
-            }
-            _write_view_blocks(
-                writer,
-                entries,
-                key,
-                modifiedc,
-                chrom_rows=chrom_rows,
-                row_chunk=int(zarr_config["row_chunk"]),
-            )
-        else:
-            _write_view_columns(writer, entries, key, modifiedc)
-    finally:
-        writer.close()
-    return key_name
+    start_col = 0
+    if append and (Path(path) / "views" / key.name()).is_dir():
+        old_ids = set(load_view_columns(path, key)["sample_id"])
+        overlap = old_ids.intersection(metadata["sample_ids"])
+        if overlap:
+            raise ValueError(f"View {key.name()} already contains sample ids: {', '.join(sorted(overlap))}")
+        writer, start_col = append_view_columns(path, key, **metadata)
+    else:
+        writer = create_view_store(path, key, chroms, offsets, n_rows, block_size=block_size, **metadata)
+    with ExitStack() as stack:
+        stack.callback(writer.close)
+        count_writer = paired_count_writer(writer) if paired else None
+        if count_writer:
+            stack.callback(count_writer.close)
+        for layer in (writer, count_writer):
+            if hasattr(layer, "ensure_all_chromosomes"):
+                layer.ensure_all_chromosomes()
+        for start in range(0, len(entries), block_size):
+            chunk = entries[start : start + block_size]
+            with ExitStack() as readers:
+                columns = []
+                for entry in chunk:
+                    groups = []
+                    for sources in entry.sources:
+                        group = []
+                        for source in sources:
+                            reader = read_track(entry.bundle_path, source, cache_chromosomes=1)
+                            readers.callback(reader.close)
+                            group.append(reader)
+                        groups.append(group)
+                    columns.append(groups)
+                for chrom, length in writer.chrom_row_counts.items():
+                    if not any(
+                        chrom in reader.chroms_present
+                        for groups in columns
+                        for group in groups
+                        for reader in group
+                    ):
+                        continue
+                    for lo in range(0, length, row_chunk):
+                        hi = min(lo + row_chunk, length)
+                        slab = np.zeros((hi - lo, len(columns)), np.uint16)
+                        count_slab = np.zeros(slab.shape, np.uint64) if paired else None
+                        for col, groups in enumerate(columns):
+                            values, counts = _column_chunk(groups, key, chrom, lo, hi, paired)
+                            if values is not None:
+                                slab[:, col] = encode_cohort_dense(values)
+                                if paired:
+                                    count_slab[:, col] = counts
+                        if slab.any():
+                            target = (chrom, lo, hi, start_col + start, start_col + start + len(chunk))
+                            writer.write_dense_chrom_block(*target, slab)
+                            if paired:
+                                count_writer.write_dense_chrom_block(*target, count_slab)
+        writer.flush()
+        if count_writer:
+            count_writer.flush()
 
 
-def _write_parallel_views(
-    output_path: str,
-    track_entries: dict[TrackKey, list[ColumnEntry]],
-    modifiedc: bool,
-    chroms: list[str],
-    chrom_offsets: np.ndarray,
-    n_rows: int,
-    block_size: int,
-    workers: int,
-    backend: str,
-    zarr_config: dict[str, Any],
-) -> None:
-    future_map = {}
-    with ProcessPoolExecutor(max_workers=min(workers, len(track_entries))) as pool:
-        for key in sorted(track_entries):
-            task = (
-                output_path,
-                key.name(),
-                track_entries[key],
-                modifiedc,
-                chroms,
-                chrom_offsets,
-                n_rows,
-                block_size,
-                backend,
-                zarr_config,
-            )
-            future_map[pool.submit(_build_view_store, task)] = key
-        for future in as_completed(future_map):
-            future.result()
-
-
-def _write_sequential_views(
-    output_path: str,
-    track_entries: dict[TrackKey, list[ColumnEntry]],
-    modifiedc: bool,
-    chroms: list[str],
-    chrom_offsets: np.ndarray,
-    n_rows: int,
-    block_size: int,
-    bundle_paths: list[str],
-    backend: str,
-    zarr_config: dict[str, Any],
-) -> None:
-    if backend == "zarr":
-        for key in sorted(track_entries):
-            _build_view_store(
-                (
-                    output_path,
-                    key.name(),
-                    track_entries[key],
-                    modifiedc,
-                    chroms,
-                    chrom_offsets,
-                    n_rows,
-                    block_size,
-                    backend,
-                    zarr_config,
-                )
-            )
-        return
-
-    writers: dict[TrackKey, object] = {}
-    column_lookup: dict[TrackKey, dict[str, int]] = {}
-    bundle_keys: dict[str, list[TrackKey]] = {}
-
-    for key in sorted(track_entries):
-        entries = track_entries[key]
-        writers[key] = create_view_store(
-            output_path,
-            key=key,
-            chroms=chroms,
-            chrom_offsets=chrom_offsets,
-            n_rows=n_rows,
-            sample_ids=[e.sample_id for e in entries],
-            bundle_paths=[e.bundle_path for e in entries],
-            platforms=[e.platform for e in entries],
-            source_paths=[e.source_path for e in entries],
-            input_tags=[e.input_tag for e in entries],
-            block_size=block_size,
-        )
-        column_lookup[key] = {entry.bundle_path: idx for idx, entry in enumerate(entries)}
-        for entry in entries:
-            bundle_keys.setdefault(entry.bundle_path, []).append(key)
-
-    try:
-        for bundle_path in tqdm(bundle_paths, desc="Writing sample bundles"):
-            for key in sorted(bundle_keys.get(bundle_path, [])):
-                for chrom, values in _dense_chrom_values_for_bundle(bundle_path, key, modifiedc).items():
-                    writers[key].write_dense_chrom(chrom, column_lookup[key][bundle_path], values)
-        for writer in writers.values():
-            writer.flush()
-    finally:
-        for writer in writers.values():
-            writer.close()
+def _check_output(path, inputs):
+    dest = Path(path).resolve()
+    for input_path in inputs:
+        source = Path(input_path).resolve()
+        if source == dest or dest in source.parents or source in dest.parents:
+            raise ValueError("Cohort output must be separate from input stores and the reference index")
 
 
 def merge_main(args):
-    bundle_paths = _expand_inputs(list(args.inputs))
+    paths = _expand_inputs(list(args.inputs))
+    mode = getattr(args, "haplotype_mode", "as-is")
     modifiedc = bool(args.modifiedc)
-    workers = max(int(getattr(args, "workers", 1)), 1)
-    block_size = max(int(getattr(args, "block_size", 64)), 1)
+    index, entries, paired = _collect_track_entries(paths, mode, modifiedc)
+    if not entries:
+        raise ValueError("No input tracks match the requested merge")
+    _check_output(args.output, [*paths, index])
+    block = max(int(getattr(args, "block_size", 64)), 1)
     backend = _normalize_backend(getattr(args, "cohort_backend", None))
-    zarr_config = _zarr_config_from_args(args)
-    _configure_zarr_threads(zarr_config, backend)
-
-    index_path, track_entries = _collect_track_entries(bundle_paths, modifiedc)
-    _validate_unique_sample_ids(track_entries)
-    index_payload = load_index(index_path)
-    if len(index_payload) >= 3:
-        chroms = index_payload[0]
-        chrom_offsets = index_payload[1]
-        pos0 = index_payload[2]
-    else:
-        raise RuntimeError(f"Unexpected index payload from load_index({index_path})")
-    n_rows = int(pos0.shape[0])
-
-    create_cohort_store(
-        args.output,
-        chroms,
-        chrom_offsets,
-        pos0,
-        index_path=index_path,
-        block_size=block_size,
-        backend=backend,
-        zarr_row_chunk=int(zarr_config["row_chunk"]),
-        zarr_codec=str(zarr_config["codec"]),
-        zarr_clevel=int(zarr_config["clevel"]),
-        zarr_shuffle=str(zarr_config["shuffle"]),
-    )
-    print(f"Merging {len(bundle_paths)} sample bundles into {args.output}")
-
-    if workers > 1 and len(track_entries) > 1:
-        _write_parallel_views(
-            args.output,
-            track_entries,
-            modifiedc,
+    config = _zarr_config_from_args(args)
+    _configure_zarr_threads(config, backend)
+    chroms, offsets, positions, *_ = load_index(index)
+    with staged_store(args.output) as stage:
+        create_cohort_store(
+            stage,
             chroms,
-            chrom_offsets,
-            n_rows,
-            block_size,
-            workers,
-            backend,
-            zarr_config,
+            offsets,
+            positions,
+            index_path=index,
+            block_size=block,
+            backend=backend,
+            zarr_row_chunk=config["row_chunk"],
+            zarr_codec=config["codec"],
+            zarr_clevel=config["clevel"],
+            zarr_shuffle=config["shuffle"],
+            haplotype_mode=mode,
+            store_counts=paired,
+            modifiedc=modifiedc,
         )
-    else:
-        _write_sequential_views(
-            args.output,
-            track_entries,
-            modifiedc,
-            chroms,
-            chrom_offsets,
-            n_rows,
-            block_size,
-            bundle_paths,
-            backend,
-            zarr_config,
-        )
-
-    print(f"Wrote cohort store: {args.output}")
-    print("Views:")
-    for key in sorted(track_entries):
-        print(f"  {key.name()} columns={len(track_entries[key])}")
+        workers = min(max(int(getattr(args, "workers", 1)), 1), len(entries))
+        tasks = [
+            (stage, key, cols, chroms, offsets, len(positions), block, config["row_chunk"])
+            for key, cols in sorted(entries.items())
+        ]
+        if workers == 1:
+            for task in tasks:
+                _write_view(*task)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_write_view, *task) for task in tasks]
+                for future in as_completed(futures):
+                    future.result()
+    print(f"Wrote {len(entries)} cohort views to {args.output}")
 
 
 def append_main(args):
-    bundle_paths = _expand_inputs(list(args.inputs))
-    modifiedc = bool(args.modifiedc)
-    cohort_path = args.cohort
-
-    manifest = load_cohort_manifest(cohort_path)
-    existing_backend = cohort_backend(cohort_path)
-    requested_backend_arg = getattr(args, "cohort_backend", None)
-    requested_backend = existing_backend if requested_backend_arg is None else _normalize_backend(requested_backend_arg)
-    if requested_backend != existing_backend:
-        print(
-            f"Warning: ignoring --cohort-backend={requested_backend}; "
-            f"existing cohort backend is {existing_backend}"
-        )
-    zarr_config = _zarr_config_from_args(args)
-    _configure_zarr_threads(zarr_config, existing_backend)
-
-    index_path, track_entries = _collect_track_entries(bundle_paths, modifiedc)
-    _validate_unique_sample_ids(track_entries)
-    existing_index_path = str(manifest.get("index_path") or index_path)
-    if existing_index_path != index_path:
-        raise ValueError(f"Cohort store index path {existing_index_path} does not match sample bundle index path {index_path}")
-
-    chroms, chrom_offsets, pos0 = load_cohort_index(cohort_path)
-    block_size = int(manifest["block_size"])
-    n_rows = int(pos0.shape[0])
-
-    for key in sorted(track_entries):
-        entries = track_entries[key]
-        view_dir = os.path.join(cohort_path, "views", key.name())
-        if os.path.isdir(view_dir):
-            existing_cols = load_view_columns(cohort_path, key)
-            existing_ids = set(existing_cols["sample_id"])
-            dup = sorted(existing_ids.intersection(e.sample_id for e in entries))
-            if dup:
-                raise ValueError(f"View {key.name()} already contains sample ids: {', '.join(dup)}")
-            writer, start_col = append_view_columns(
-                cohort_path,
+    paths = _expand_inputs(list(args.inputs))
+    path = args.cohort
+    _check_output(path, paths)
+    with staged_store(path, append=True) as stage:
+        manifest = load_cohort_manifest(stage)
+        mode = manifest.get("haplotype_mode", "as-is")
+        modifiedc = bool(args.modifiedc or manifest.get("modifiedc", False))
+        index, entries, paired = _collect_track_entries(paths, mode, modifiedc)
+        if bool(manifest.get("count_encoding")) != paired:
+            raise ValueError("Appended samples and the cohort must agree on paired count storage")
+        if (manifest.get("index_path") or index) != index:
+            raise ValueError("Cohort and appended samples must use the same reference index")
+        if paired and modifiedc != bool(manifest.get("modifiedc")):
+            raise ValueError("Appended count-enabled samples must use the cohort's modification policy")
+        config = _zarr_config_from_args(args)
+        _configure_zarr_threads(config, cohort_backend(stage))
+        chroms, offsets, positions = load_cohort_index(stage)
+        for key, cols in sorted(entries.items()):
+            _write_view(
+                stage,
                 key,
-                sample_ids=[e.sample_id for e in entries],
-                bundle_paths=[e.bundle_path for e in entries],
-                platforms=[e.platform for e in entries],
-                source_paths=[e.source_path for e in entries],
-                input_tags=[e.input_tag for e in entries],
+                cols,
+                chroms,
+                offsets,
+                len(positions),
+                manifest["block_size"],
+                int(manifest.get("zarr_row_chunk", config["row_chunk"])),
+                append=True,
             )
-            try:
-                for offset, entry in enumerate(entries, start=start_col):
-                    for chrom, values in _dense_chrom_values_for_bundle(entry.bundle_path, key, modifiedc).items():
-                        writer.write_dense_chrom(chrom, offset, values)
-                writer.flush()
-            finally:
-                writer.close()
-        else:
-            writer = create_view_store(
-                cohort_path,
-                key=key,
-                chroms=chroms,
-                chrom_offsets=chrom_offsets,
-                n_rows=n_rows,
-                sample_ids=[e.sample_id for e in entries],
-                bundle_paths=[e.bundle_path for e in entries],
-                platforms=[e.platform for e in entries],
-                source_paths=[e.source_path for e in entries],
-                input_tags=[e.input_tag for e in entries],
-                block_size=block_size,
-            )
-            try:
-                _write_view_columns(writer, entries, key, modifiedc)
-            finally:
-                writer.close()
-
-    print(f"Appended {len(bundle_paths)} sample bundles into {cohort_path}")
-    print("Views updated:")
-    for key in sorted(track_entries):
-        print(f"  {key.name()} +{len(track_entries[key])} columns")
+    print(f"Appended {len(paths)} sample bundles into {path}")

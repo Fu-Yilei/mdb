@@ -16,6 +16,7 @@ from mdb.schema import (
     infer_sample_id,
 )
 from mdb.storage import write_sample_bundle
+from mdb.store_transaction import staged_store
 
 
 def load_index(index_npz: str):
@@ -78,7 +79,11 @@ def create_main(args, logger=None):
     index_npz = str(args.npz)
     bed_path = str(args.bed)
     output_mdb = str(args.output)
-    min_cov = int(args.min_coverage)
+    store_counts = bool(getattr(args, "store_counts", False))
+    cutoff = getattr(args, "min_coverage", None)
+    if store_counts and cutoff is not None:
+        raise ValueError("--store-counts cannot be used with -c/--min_coverage. Remove the coverage cutoff.")
+    min_cov = 0 if store_counts else int(cutoff if cutoff is not None else 5)
     sample_id = str(args.sample_id) if getattr(args, "sample_id", None) else infer_sample_id(output_mdb)
 
     if platform not in {"ont", "pacbio"}:
@@ -106,8 +111,12 @@ def create_main(args, logger=None):
         for source in [*sources, *ignored, Path(index_npz).resolve()]:
             if source == output_path or output_path in source.parents:
                 raise ValueError("MethBat output directory must not contain an input BED or the reference index")
-        tracks, import_report = methbat_bed_parsing(bed_path, chrom_slices, pos0, min_cov)
+        tracks, import_report = methbat_bed_parsing(bed_path, chrom_slices, pos0, min_cov, store_counts=store_counts)
         bed_map = {key.name(): track.source_path for key, track in tracks.items()}
+    elif store_counts:
+        from mdb.pileup_counts import read_paired_tracks
+
+        tracks, bed_map = read_paired_tracks(bed_path, platform, chrom_slices, pos0)
     elif platform == "ont":
         _stats, matrices, bed_map = ont_bed_parsing(
             input_path=bed_path,
@@ -190,11 +199,18 @@ def create_main(args, logger=None):
         index_path=os.path.abspath(index_npz),
         tracks=tracks,
     )
-    write_sample_bundle(output_mdb, bundle)
-    _write_bed_map(output_mdb, bed_map)
+    output_path = Path(output_mdb).resolve()
+    for path in [index_npz, *bed_map.values()]:
+        source = Path(path).resolve()
+        if source == output_path or output_path in source.parents:
+            raise ValueError("Output directory must not contain an input BED or the reference index")
+    with staged_store(output_mdb) as stage:
+        write_sample_bundle(stage, bundle)
+        _write_bed_map(stage, bed_map)
+        if import_report is not None:
+            with open(os.path.join(stage, "import_summary.json"), "w") as handle:
+                json.dump(import_report, handle, indent=2)
     if import_report is not None:
-        with open(os.path.join(output_mdb, "import_summary.json"), "w") as handle:
-            json.dump(import_report, handle, indent=2)
         imported = sum(len(track.row_ids) for track in tracks.values())
         print(f"Imported {imported} MethBat CpG track observations; see import_summary.json for filtered rows")
         if import_report["ignored_6mA_files"]:

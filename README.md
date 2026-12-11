@@ -154,12 +154,10 @@ Only sites present in the supplied reference CpG index are imported:
 
 `import_summary.json` records source metadata, imported observations by track,
 coverage-filtered and off-index rows, and skipped 6mA files. Use the same
-reference assembly and chromosome naming as the BAM. Other MethBat count and
-probability columns are not stored; this is not a lossless pileup archive.
-The existing cohort representation stores methylation values, not per-cell
-coverage. Duplicate CpGs within a track, invalid values, and sample coverage
-above the storage limit of 65,534 are rejected instead of silently overwritten
-or truncated.
+reference assembly and chromosome naming as the BAM. The default MethBat
+sample format supports coverage through 65,534. The optional paired count
+format uses unsigned 32-bit read counts. Both validate the input before
+publishing the store.
 
 The sample bundle supports the usual merge, append, query, grouping, PCA,
 statistics, visualization, and TensorQTL-export workflows. MethBat's 5mC and
@@ -168,6 +166,53 @@ combines assays with matching haplotype and strand, so it does not sum the
 unstranded 5mC track with stranded 5hmC tracks.
 
 ### 3) Merge sample bundles into a cohort
+
+#### Paired read counts and haplotype modes
+
+`mdb create --store-counts` retains every reported, indexed CpG with a valid
+call and positive depth. It disables the default coverage cutoff of 5.
+Supplying any explicit `-c` or `--min_coverage` together with `--store-counts`
+is an error, including `-c 0`. The option keeps the caller’s original
+haplotypes. Use the input directory or prefix to import separate HP files.
+In paired modkit inputs, `+` and `-` identify strand-specific calls and
+`.` identifies strand-combined calls.
+
+```bash
+mdb create -p ont -n ref.npz -b ont_pileups/ -o ont.smdb --store-counts
+mdb create -p pacbio -n ref.npz -b pb.cpg_scores -o pb.smdb --store-counts
+mdb merge -i ont.smdb pb.smdb -o cohort.mmdb --haplotype-mode add-combined
+mdb query -i cohort.mmdb --sample-id ont --locus chr20:60008 --min-coverage 5
+```
+
+| `mdb merge --haplotype-mode` | Tracks written per sample, assay and strand |
+|---|---|
+| `as-is` (default) | Keep the tracks present in each sample. |
+| `add-combined` | Keep HP tracks and use the caller’s combined track if supplied. Build a combined track when it is absent. |
+| `combined-only` | Apply the same combined-track rule and write only the combined calls and their matching counts. |
+
+A synthesized track sums the available phased methylated reads and coverage
+at each CpG, then calculates the methylation fraction from those two sums.
+For example, HP1 at `2/2` and HP2 at `0/8` yield `2/10` (20%). A CpG
+observed on just one haplotype uses its observed depth. The column’s
+`input_tag` identifies phased-only synthesis. A caller-supplied combined
+track takes precedence for the whole track, including its missing sites.
+Synthesis requires count-enabled sample bundles. Call-only bundles with
+native combined tracks can also use `combined-only`.
+
+Counts belong to the parent `.smdb` or `.mmdb` under `counts/`. They share
+its CpG index, tracks and sample column order. Merge and append carry
+them with the calls on both NPY and Zarr. All inputs in a cohort must agree
+on count storage. Append inherits the cohort’s haplotype mode.
+
+Queries on a paired store report `methylated_reads`, `coverage` and
+`count_source`. Modkit supplies `N_mod/N_valid_cov`. MethBat and
+pb-cpg-tools count mode supply `mod_count/cov`. For pb-cpg-tools model
+output the numerator is the caller’s estimate, labeled
+`pb-cpg-tools.est_mod_count`. Percentages alone cannot supply read counts.
+A query depth cutoff masks the call and counts together and preserves the
+stored data. A covered `0/N` remains a measured zero. Python callers can
+read matching integer matrices with `mdb.storage.read_view_counts(path, key, rows)`.
+The returned coverage matrix uses zero for missing cells.
 
 Default backend (`zarr`):
 
@@ -418,8 +463,8 @@ mdb export-tensorqtl -i cohort.mmdb -o methylation.imputed.bed.gz \
 ```
 
 All-missing and constant rows are always excluded. Valid zero methylation is
-preserved. Read-depth thresholds were applied when creating the sample bundles;
-the merged cohort does not retain per-cell coverage for additional depth filtering.
+preserved. For a depth threshold in TensorQTL export, apply the threshold during
+call-only sample creation. Paired cohorts also support depth filtering in `mdb query`.
 
 Use `--sample-file samples.txt` to select and order source samples, one ID per
 line. Use `--sample-map sample_map.tsv` to rename columns for genotype matching;

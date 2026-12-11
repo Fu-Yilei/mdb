@@ -70,9 +70,10 @@ pb-cpg-tools schemas are supported: count-mode `mod_score` and model-mode
 `discretized_mod_score`. Their percentages are converted to beta fractions.
 PacBio provides `5mC`; it does not supply a separate `5hmC` view.
 
-The creation threshold is `-c 5` or `--min_coverage 5`. The exporter cannot
-apply a new read-depth threshold because cohort values do not retain per-cell
-coverage measurements.
+The default creation threshold is `-c 5`. Set it during call-only sample
+creation to apply a depth cutoff to the TensorQTL export. Alternatively,
+`mdb create --store-counts` retains all reported calls and their counts for
+depth filtering in `mdb query`. This option and `-c` are mutually exclusive.
 
 ## 3. Optionally build a grouped database
 

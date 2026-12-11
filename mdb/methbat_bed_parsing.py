@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from mdb.schema import COVERAGE_MISSING, SampleTrack, TrackKey, encode_percent
+from mdb.schema import COVERAGE_MISSING, MAX_READ_COUNT, SampleTrack, TrackKey, encode_percent
 
 
 HAPLOTYPES = {"Total": "combined", "hap1": "hp1", "hap2": "hp2"}
@@ -43,7 +43,7 @@ def discover_methbat_beds(path: str) -> tuple[list[Path], list[Path]]:
     return beds, [found["6mA"]] if "6mA" in found else []
 
 
-def _read_bed(path: Path) -> tuple[str, dict[str, str], pl.DataFrame]:
+def _read_bed(path: Path, store_counts: bool = False) -> tuple[str, dict[str, str], pl.DataFrame]:
     metadata = {}
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as handle:
@@ -61,11 +61,14 @@ def _read_bed(path: Path) -> tuple[str, dict[str, str], pl.DataFrame]:
         )
     lf = pl.scan_csv(
         path, separator="\t", has_header=True, comment_prefix="##",
-        schema_overrides={"#chrom": pl.String, "chrom": pl.String, **DTYPES},
+        schema_overrides={"#chrom": pl.String, "chrom": pl.String, **DTYPES,
+                          **({"mod_count": pl.Int64} if store_counts else {})},
     )
     if "#chrom" in lf.collect_schema().names():
         lf = lf.rename({"#chrom": "chrom"})
     needed = ["chrom", *DTYPES]
+    if store_counts:
+        needed.append("mod_count")
     missing = set(needed) - set(lf.collect_schema().names())
     if missing:
         raise ValueError(f"{path}: MethBat file missing columns {sorted(missing)}")
@@ -81,17 +84,20 @@ def _read_bed(path: Path) -> tuple[str, dict[str, str], pl.DataFrame]:
     allowed_strands = {"."} if assay == "5mC" else {"+", "-"}
     if set(df["strand"].unique()) - allowed_strands:
         raise ValueError(f"{path}: invalid strand for {assay}; expected {sorted(allowed_strands)}")
+    max_depth = int(MAX_READ_COUNT) if store_counts else int(COVERAGE_MISSING) - 1
     invalid = df.filter(
         (pl.col("start") < 0) | (pl.col("end") != pl.col("start") + 1)
         | ~pl.col("mod_score").is_finite()
         | (pl.col("mod_score") < 0) | (pl.col("mod_score") > 100)
-        | (pl.col("cov") <= 0) | (pl.col("cov") >= int(COVERAGE_MISSING))
+        | (pl.col("cov") <= 0) | (pl.col("cov") > max_depth)
     )
     if invalid.height:
         raise ValueError(
             f"{path}: invalid MethBat coordinates, mod_score, or coverage; require "
-            "0-based single-base intervals, finite percentages in [0,100], and cov in [1,65534]"
+            f"0-based single-base intervals, finite percentages in [0,100], and cov in [1,{max_depth}]"
         )
+    if store_counts and df.filter((pl.col("mod_count") < 0) | (pl.col("mod_count") > pl.col("cov"))).height:
+        raise ValueError(f"{path}: mod_count must be between 0 and coverage")
     return assay, metadata, df
 
 
@@ -100,6 +106,7 @@ def methbat_bed_parsing(
     chrom_slices: dict[str, tuple[int, int]],
     cpg_pos0: np.ndarray,
     min_cov: int,
+    store_counts: bool = False,
 ) -> tuple[dict[TrackKey, SampleTrack], dict]:
     """Keep Total/haplotypes separate, retain depth, and normalize reverse CpG 5hmC.
 
@@ -116,10 +123,11 @@ def methbat_bed_parsing(
         "coordinates": "0-based reference CpG C; reverse 5hmC start is shifted by -1",
         "coverage": "actual MethBat cov, retained in sample tracks",
         "extra_count_and_probability_columns_retained": False,
+        **({"paired_count_columns": ["mod_count", "cov"]} if store_counts else {}),
     }
     tracks = {}
     for path in paths:
-        assay, metadata, df = _read_bed(path)
+        assay, metadata, df = _read_bed(path, store_counts)
         file_report = {
             "path": str(path), "assay": assay, "metadata": metadata,
             "rows_input": df.height, "tracks": {},
@@ -130,7 +138,8 @@ def methbat_bed_parsing(
             if key in tracks:
                 raise ValueError(f"Duplicate MethBat track {key.name()} across input files")
             retained = group.filter(pl.col("cov") >= min_cov)
-            row_parts, value_parts, coverage_parts = [], [], []
+            row_parts, value_parts, coverage_parts, count_parts = [], [], [], []
+            depth_dtype = np.uint32 if store_counts else np.uint16
             for (chrom,), sub in retained.group_by("chrom", maintain_order=True):
                 if chrom not in chrom_slices:
                     continue
@@ -145,17 +154,24 @@ def methbat_bed_parsing(
                 matches[in_range] = ref_pos[positions[in_range]] == starts[in_range]
                 row_parts.append((positions[matches] + lo).astype(np.uint32))
                 value_parts.append(encode_percent(sub["mod_score"].to_numpy()[matches]))
-                coverage_parts.append(sub["cov"].to_numpy()[matches].astype(np.uint16))
+                coverage_parts.append(sub["cov"].to_numpy()[matches].astype(depth_dtype))
+                if store_counts:
+                    count_parts.append(sub["mod_count"].to_numpy()[matches].astype(np.uint32))
             row_ids = np.concatenate(row_parts) if row_parts else np.empty(0, dtype=np.uint32)
             values = np.concatenate(value_parts) if value_parts else np.empty(0, dtype=np.uint16)
-            coverage = np.concatenate(coverage_parts) if coverage_parts else np.empty(0, dtype=np.uint16)
+            coverage = np.concatenate(coverage_parts) if coverage_parts else np.empty(0, dtype=depth_dtype)
             order = np.argsort(row_ids, kind="stable")
             row_ids, values, coverage = row_ids[order], values[order], coverage[order]
             if row_ids.size > 1 and np.any(row_ids[1:] == row_ids[:-1]):
                 raise ValueError(f"{path}: duplicate CpG rows within MethBat track {key.name()}")
+            methylated = None
+            if store_counts:
+                methylated = np.concatenate(count_parts)[order] if count_parts else np.empty(0, np.uint32)
             tracks[key] = SampleTrack(
                 key=key, row_ids=row_ids, values=values, coverage=coverage,
                 platform="pacbio", input_tag=key.haplotype, source_path=str(path), min_coverage=min_cov,
+                methylated_reads=methylated,
+                count_source="methbat.mod_count" if store_counts else None,
             )
             file_report["tracks"][key.name()] = {
                 "rows_input": group.height,

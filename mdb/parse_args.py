@@ -29,7 +29,10 @@ def parse_args(argv):
     create_parser.add_argument("-n", "--npz", required=True, help="Reference NPZ file from mdb index")
     create_parser.add_argument("-b", "--bed", required=True, help="Input BED file, BED prefix, or BED directory")
     create_parser.add_argument("-o", "--output", required=True, help="Output sample bundle directory path")
-    create_parser.add_argument("-c", "--min_coverage", type=int, default=5, help="Minimum coverage threshold, default=5")
+    create_parser.add_argument("-c", "--min_coverage", "--min-coverage", type=int,
+                               help="Minimum coverage threshold, default=5 without --store-counts")
+    create_parser.add_argument("--store-counts", action="store_true",
+                               help="Keep all called sites and store their methylated-read counts and coverage")
     create_parser.add_argument("--sample-id", help="Explicit sample id to store in the output bundle")
     create_parser.add_argument(
         "--reader",
@@ -45,7 +48,13 @@ def parse_args(argv):
         help="Per-file workers for tabix-backed chromosome fetch, default=1",
     )
 
-    merge_parser = subparsers.add_parser("merge", help="Merge sample bundles into a cohort store directory (.mmdb)")
+    merge_parser = subparsers.add_parser(
+        "merge", help="Merge sample bundles into a cohort store directory (.mmdb)",
+        description="Merge sample methylation calls and their attached read counts using one sample column order.",
+    )
+    merge_parser.add_argument("--haplotype-mode", choices=("as-is", "add-combined", "combined-only"),
+                              default="as-is", help="Keep input tracks (default), add missing combined tracks, or keep only combined. "
+                              "Building a missing track requires samples created with --store-counts.")
     merge_parser.add_argument("-i", "--inputs", nargs="+", required=True, help="Input sample bundle directories, globs, or a .txt manifest")
     merge_parser.add_argument("-m", "--modifiedc", action="store_true", help="Build modifiedC cohort views by combining 5mC and 5hmC")
     merge_parser.add_argument("-o", "--output", required=True, help="Output cohort store directory path")
@@ -525,6 +534,7 @@ def parse_args(argv):
     query_parser.add_argument("--assay", default="5mC", help="Track assay to query, default=5mC")
     query_parser.add_argument("--haplotype", default="combined", help="Track haplotype to query, default=combined")
     query_parser.add_argument("--strand", default="combined", help="Track strand to query, default=combined")
+    query_parser.add_argument("--min-coverage", type=int, help="Mask calls below this depth in a count-enabled store")
     query_target = query_parser.add_mutually_exclusive_group(required=True)
     query_target.add_argument("-l", "--locus", help="Genomic locus as chrom:pos0")
     query_target.add_argument("-r", "--region", help="Genomic interval as chrom:start-end using 0-based inclusive coordinates")
@@ -603,4 +613,10 @@ def parse_args(argv):
     if len(argv) == 0:
         parser.print_help(sys.stderr)
         sys.exit(1)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "create" and args.store_counts and args.min_coverage is not None:
+        create_parser.error("--store-counts cannot be used with -c/--min_coverage. Remove the coverage cutoff "
+                            "to store all reported calls and their counts. You can filter by coverage later.")
+    if args.command == "create" and not args.store_counts and args.min_coverage is None:
+        args.min_coverage = 5
+    return args

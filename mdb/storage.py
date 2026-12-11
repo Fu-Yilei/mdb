@@ -12,7 +12,8 @@ from typing import Any, Iterator
 import numpy as np
 
 from mdb.schema import (
-    COHORT_STORE_KIND,
+    COUNT_ENCODING,
+    COHORT_STORE_KIND as COHORT_STORE_KIND,
     COHORT_STORE_KINDS,
     COHORT_STORE_NPY_KIND,
     COHORT_STORE_ZARR_KIND,
@@ -20,10 +21,12 @@ from mdb.schema import (
     FORMAT_VERSION,
     SAMPLE_STORE_KIND,
     SampleBundle,
-    SampleTrack,
+    SampleTrack as SampleTrack,
     TrackKey,
     VALUE_DENOMINATOR,
     VALUE_MISSING,
+    pack_counts,
+    unpack_counts,
 )
 
 SAMPLE_MANIFEST = "manifest.json"
@@ -164,10 +167,17 @@ def _sample_coverage_path(path: str, key: TrackKey, chrom: str) -> str:
     return os.path.join(_sample_chrom_dir(path, key, chrom), TRACK_COVERAGE_FILE)
 
 
+def _sample_counts_path(path: str, key: TrackKey, chrom: str) -> str:
+    return os.path.join(path, "counts", key.name(), f"{chrom}.npy")
+
+
 def write_sample_bundle(path: str, bundle: SampleBundle) -> None:
     _prepare_output_dir(path)
     os.makedirs(os.path.join(path, TRACKS_DIR), exist_ok=True)
     chroms, chrom_offsets, pos0 = load_reference_index(bundle.index_path)
+    paired = any(t.methylated_reads is not None for t in bundle.tracks.values())
+    if paired and any(t.methylated_reads is None for t in bundle.tracks.values()):
+        raise ValueError("Every track in a count-enabled sample must carry paired counts")
     manifest = {
         "kind": SAMPLE_STORE_KIND,
         "format_version": FORMAT_VERSION,
@@ -176,6 +186,8 @@ def write_sample_bundle(path: str, bundle: SampleBundle) -> None:
         "index_path": bundle.index_path,
         "tracks": [key.name() for key in sorted(bundle.tracks)],
     }
+    if paired:
+        manifest["count_encoding"] = COUNT_ENCODING
     _write_json(os.path.join(path, SAMPLE_MANIFEST), manifest)
 
     n_rows = int(pos0.shape[0])
@@ -191,7 +203,7 @@ def write_sample_bundle(path: str, bundle: SampleBundle) -> None:
         os.makedirs(os.path.join(track_dir, TRACK_CHROMS_DIR), exist_ok=True)
         row_ids = np.asarray(track.row_ids, dtype=np.int64)
         values = np.asarray(track.values, dtype=np.uint16)
-        coverage = np.asarray(track.coverage, dtype=np.uint16)
+        coverage = track.coverage
         chroms_present: list[str] = []
 
         for chrom, chrom_start, chrom_end in zip(chroms, chrom_offsets, chrom_ends, strict=False):
@@ -204,12 +216,19 @@ def write_sample_bundle(path: str, bundle: SampleBundle) -> None:
             os.makedirs(chrom_dir, exist_ok=True)
             chrom_len = int(chrom_end - chrom_start)
             value_arr = np.full(chrom_len, VALUE_MISSING, dtype=np.uint16)
-            coverage_arr = np.full(chrom_len, COVERAGE_MISSING, dtype=np.uint16)
             local_rows = (row_ids[lo:hi] - int(chrom_start)).astype(np.int64, copy=False)
             value_arr[local_rows] = values[lo:hi]
-            coverage_arr[local_rows] = coverage[lo:hi]
             np.save(_sample_value_path(path, key, chrom), value_arr)
-            np.save(_sample_coverage_path(path, key, chrom), coverage_arr)
+            if paired:
+                count_arr = np.zeros(chrom_len, dtype=np.uint64)
+                count_arr[local_rows] = pack_counts(track.methylated_reads[lo:hi], coverage[lo:hi])
+                count_path = _sample_counts_path(path, key, chrom)
+                os.makedirs(os.path.dirname(count_path), exist_ok=True)
+                np.save(count_path, count_arr)
+            else:
+                coverage_arr = np.full(chrom_len, COVERAGE_MISSING, dtype=np.uint16)
+                coverage_arr[local_rows] = coverage[lo:hi]
+                np.save(_sample_coverage_path(path, key, chrom), coverage_arr)
 
         _write_json(
             os.path.join(track_dir, TRACK_MANIFEST),
@@ -219,6 +238,7 @@ def write_sample_bundle(path: str, bundle: SampleBundle) -> None:
                 "strand": key.strand,
                 "platform": track.platform,
                 "input_tag": track.input_tag,
+                **({"count_source": track.count_source} if paired else {}),
                 "source_path": track.source_path,
                 "min_coverage": int(track.min_coverage),
                 "n_obs_rows": int(track.row_ids.shape[0]),
@@ -244,11 +264,12 @@ def load_track_manifest(path: str, key: TrackKey) -> dict:
 
 
 class DenseSampleTrackReader:
-    def __init__(self, path: str, key: TrackKey):
+    def __init__(self, path: str, key: TrackKey, *, cache_chromosomes: int = 16):
         self.path = path
         self.key = key
         self.manifest = sample_manifest(path)
         self.track_meta = load_track_manifest(path, key)
+        self.count_source = self.track_meta.get("count_source")
         self.platform = str(self.track_meta["platform"])
         self.input_tag = str(self.track_meta["input_tag"])
         self.source_path = str(self.track_meta["source_path"])
@@ -263,8 +284,8 @@ class DenseSampleTrackReader:
             [int(self.chrom_offsets[i + 1]) if i + 1 < len(self.chrom_offsets) else self.n_rows for i in range(len(self.chroms))],
             dtype=np.int64,
         )
-        self._value_cache = _ArrayCache(max_open=16)
-        self._coverage_cache = _ArrayCache(max_open=16)
+        self._value_cache = _ArrayCache(max_open=cache_chromosomes)
+        self._coverage_cache = _ArrayCache(max_open=cache_chromosomes)
 
     def _chrom_len(self, chrom: str) -> int:
         bounds = _index_chrom_bounds(self.chroms, self.chrom_offsets, self.pos0, chrom)
@@ -285,6 +306,8 @@ class DenseSampleTrackReader:
         raise FileNotFoundError(path)
 
     def chrom_coverage(self, chrom: str, *, allow_missing: bool = False) -> np.ndarray:
+        if self.count_source:
+            return (self.chrom_counts(chrom, allow_missing=allow_missing) >> 32).astype(np.uint32)
         path = _sample_coverage_path(self.path, self.key, chrom)
         if os.path.exists(path):
             return self._coverage_cache.get(path, mode="r")
@@ -292,18 +315,31 @@ class DenseSampleTrackReader:
             return np.full(self._chrom_len(chrom), COVERAGE_MISSING, dtype=np.uint16)
         raise FileNotFoundError(path)
 
+    def chrom_counts(self, chrom: str, *, allow_missing: bool = False) -> np.ndarray:
+        if not self.count_source:
+            raise ValueError(f"Track {self.key.name()} has no paired counts")
+        if allow_missing and chrom not in self.chroms_present:
+            return np.zeros(self._chrom_len(chrom), np.uint64)
+        return self._coverage_cache.get(_sample_counts_path(self.path, self.key, chrom), mode="r")
+
     def close(self) -> None:
         self._value_cache.close()
         self._coverage_cache.close()
 
 
-def read_track(path: str, key: TrackKey) -> DenseSampleTrackReader:
-    return DenseSampleTrackReader(path, key)
+def read_track(path: str, key: TrackKey, *, cache_chromosomes: int = 16) -> DenseSampleTrackReader:
+    return DenseSampleTrackReader(path, key, cache_chromosomes=cache_chromosomes)
 
 
 def _point_result_sample(sample_id: str, track: DenseSampleTrackReader, chrom: str, pos0: int, idx: int) -> dict:
     values = track.chrom_values(chrom, allow_missing=True)
-    coverage = track.chrom_coverage(chrom, allow_missing=True)
+    if track.count_source:
+        x, n = unpack_counts(track.chrom_counts(chrom)[idx])
+        if not n:
+            raise ValueError(f"Missing read counts for a called CpG in {track.path}, {track.key.name()}, {chrom}")
+        count_fields = {"coverage": int(n), "methylated_reads": int(x), "count_source": track.count_source}
+    else:
+        count_fields = {"coverage": int(track.chrom_coverage(chrom)[idx])}
     return {
         "sample_id": sample_id,
         "track": track.key.name(),
@@ -311,7 +347,7 @@ def _point_result_sample(sample_id: str, track: DenseSampleTrackReader, chrom: s
         "pos0": pos0,
         "value_percent": float(values[idx]) / 100.0,
         "value_fraction": float(values[idx]) / VALUE_DENOMINATOR,
-        "coverage": int(coverage[idx]),
+        **count_fields,
         "source_path": track.source_path,
         "input_tag": track.input_tag,
     }
@@ -363,8 +399,14 @@ def query_sample_range(path: str, key: TrackKey, chrom: str, start_pos0: int, en
         lo = int(np.searchsorted(chrom_pos, np.uint32(start_pos0), side="left"))
         hi = int(np.searchsorted(chrom_pos, np.uint32(end_pos0), side="right"))
         values = np.asarray(track.chrom_values(chrom, allow_missing=True)[lo:hi], dtype=np.uint16)
-        coverage = np.asarray(track.chrom_coverage(chrom, allow_missing=True)[lo:hi], dtype=np.uint16)
         mask = values != VALUE_MISSING
+        if track.count_source:
+            raw = track.chrom_counts(chrom, allow_missing=True)[lo:hi]
+            if not np.array_equal(raw != 0, mask):
+                raise ValueError(f"Call/count mask mismatch in {path}, {key.name()}, {chrom}")
+            methylated, coverage = unpack_counts(raw)
+        else:
+            coverage = track.chrom_coverage(chrom, allow_missing=True)[lo:hi]
         return {
             "sample_id": str(manifest["sample_id"]),
             "track": key.name(),
@@ -373,15 +415,17 @@ def query_sample_range(path: str, key: TrackKey, chrom: str, start_pos0: int, en
             "end_pos0": end_pos0,
             "source_path": track.source_path,
             "input_tag": track.input_tag,
+            **({"count_source": track.count_source} if track.count_source else {}),
             "count": int(np.count_nonzero(mask)),
             "records": [
                 {
-                    "pos0": int(pos),
-                    "value_percent": float(val) / 100.0,
-                    "value_fraction": float(val) / VALUE_DENOMINATOR,
-                    "coverage": int(cov),
+                    "pos0": int(chrom_pos[lo + i]),
+                    "value_percent": float(values[i]) / 100.0,
+                    "value_fraction": float(values[i]) / VALUE_DENOMINATOR,
+                    "coverage": int(coverage[i]),
+                    **({"methylated_reads": int(methylated[i])} if track.count_source else {}),
                 }
-                for pos, val, cov in zip(chrom_pos[lo:hi][mask], values[mask], coverage[mask], strict=False)
+                for i in np.flatnonzero(mask)
             ],
         }
     finally:
@@ -408,6 +452,9 @@ def create_cohort_store(
     zarr_codec: str = "zstd",
     zarr_clevel: int = 5,
     zarr_shuffle: str = "bitshuffle",
+    haplotype_mode: str = "as-is",
+    store_counts: bool = False,
+    modifiedc: bool = False,
 ) -> None:
     backend = _normalize_cohort_backend(backend)
     _prepare_output_dir(path)
@@ -421,7 +468,11 @@ def create_cohort_store(
         "value_offset": int(COHORT_VALUE_OFFSET),
         "index_path": index_path,
         "block_size": int(block_size),
+        "haplotype_mode": haplotype_mode,
+        "modifiedc": modifiedc,
     }
+    if store_counts:
+        manifest["count_encoding"] = COUNT_ENCODING
     if backend == "zarr":
         if zarr_codec != "zstd":
             raise ValueError(f"Unsupported zarr codec: {zarr_codec}")
@@ -485,7 +536,8 @@ def _write_columns_tsv(path: str, rows: list[dict]) -> None:
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(
             f,
-            fieldnames=["sample_id", "bundle_path", "platform", "source_path", "input_tag", "block_idx", "col_idx"],
+            fieldnames=["sample_id", "bundle_path", "platform", "source_path", "input_tag", "block_idx", "col_idx"]
+                       + (["count_source"] if rows and "count_source" in rows[0] else []),
             delimiter="\t",
         )
         writer.writeheader()
@@ -530,7 +582,11 @@ def load_view_columns(path: str, key: TrackKey) -> dict[str, list]:
     }
     with open(os.path.join(cohort_view_dir(path, key), VIEW_COLUMNS), "r", newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
+        if "count_source" in (reader.fieldnames or ()):
+            cols["count_source"] = []
         for row in reader:
+            if "count_source" in cols:
+                cols["count_source"].append(row["count_source"])
             cols["sample_id"].append(row["sample_id"])
             cols["bundle_path"].append(row["bundle_path"])
             cols["platform"].append(row["platform"])
@@ -622,7 +678,9 @@ class NpyViewBlockWriter:
         n_rows: int,
         n_samples: int,
         block_size: int,
+        dtype=np.uint16,
     ):
+        self.dtype = np.dtype(dtype)
         self.path = path
         self.key = key
         self.chroms = list(chroms)
@@ -652,7 +710,7 @@ class NpyViewBlockWriter:
         arr = np.lib.format.open_memmap(
             block_path,
             mode="w+",
-            dtype=np.uint16,
+            dtype=self.dtype,
             shape=(self.chrom_row_counts[chrom], self.block_size),
         )
         arr.flush()
@@ -668,7 +726,7 @@ class NpyViewBlockWriter:
         block_idx = int(global_col_idx // self.block_size)
         col_idx = int(global_col_idx % self.block_size)
         arr = self._open_block(chrom, block_idx)
-        dense_values = np.asarray(values, dtype=np.uint16)
+        dense_values = np.asarray(values, dtype=self.dtype)
         if dense_values.shape[0] != arr.shape[0]:
             raise ValueError(
                 f"Chromosome length mismatch for {chrom}: expected {arr.shape[0]} rows, got {dense_values.shape[0]}"
@@ -686,7 +744,7 @@ class NpyViewBlockWriter:
     ) -> None:
         if col_hi <= col_lo or row_hi <= row_lo:
             return
-        values = np.asarray(values, dtype=np.uint16)
+        values = np.asarray(values, dtype=self.dtype)
         if values.shape != (row_hi - row_lo, col_hi - col_lo):
             raise ValueError(
                 f"Block shape mismatch for {chrom}: expected {(row_hi - row_lo, col_hi - col_lo)}, got {values.shape}"
@@ -716,7 +774,9 @@ class ZarrViewBlockWriter:
         n_samples: int,
         block_size: int,
         zarr_config: dict[str, Any] | None = None,
+        dtype=np.uint16,
     ):
+        self.dtype = np.dtype(dtype)
         self.path = path
         self.key = key
         self.chroms = list(chroms)
@@ -770,7 +830,7 @@ class ZarrViewBlockWriter:
             arr = self._zarr.create(
                 shape=(rows, self.n_samples),
                 chunks=(int(self.zarr_config["row_chunk"]), self.block_size),
-                dtype=np.uint16,
+                dtype=self.dtype,
                 store=store_path,
                 overwrite=True,
                 zarr_format=2,
@@ -782,7 +842,7 @@ class ZarrViewBlockWriter:
 
     def write_dense_chrom(self, chrom: str, global_col_idx: int, values: np.ndarray) -> None:
         arr = self._open_chrom(chrom)
-        dense_values = np.asarray(values, dtype=np.uint16)
+        dense_values = np.asarray(values, dtype=self.dtype)
         if dense_values.shape[0] != arr.shape[0]:
             raise ValueError(f"Chromosome length mismatch for {chrom}: expected {arr.shape[0]}, got {dense_values.shape[0]}")
         arr[:, int(global_col_idx)] = dense_values
@@ -799,7 +859,7 @@ class ZarrViewBlockWriter:
         if col_hi <= col_lo or row_hi <= row_lo:
             return
         arr = self._open_chrom(chrom)
-        payload = np.asarray(values, dtype=np.uint16)
+        payload = np.asarray(values, dtype=self.dtype)
         expected = (row_hi - row_lo, col_hi - col_lo)
         if payload.shape != expected:
             raise ValueError(f"Block shape mismatch for {chrom}: expected {expected}, got {payload.shape}")
@@ -821,6 +881,15 @@ class ZarrViewBlockWriter:
 ViewBlockWriter = NpyViewBlockWriter
 
 
+def paired_count_writer(writer):
+    """Use the call writer's exact row, sample and block coordinates, without a second column table."""
+    args = (os.path.join(writer.path, "counts"), writer.key, writer.chroms, writer.chrom_offsets,
+            writer.n_rows, writer.n_samples, writer.block_size)
+    if isinstance(writer, ZarrViewBlockWriter):
+        return ZarrViewBlockWriter(*args, zarr_config=writer.zarr_config, dtype=np.uint64)
+    return NpyViewBlockWriter(*args, dtype=np.uint64)
+
+
 def create_view_store(
     path: str,
     key: TrackKey,
@@ -833,6 +902,7 @@ def create_view_store(
     source_paths: list[str],
     input_tags: list[str],
     block_size: int,
+    count_sources: list[str] | None = None,
 ) -> NpyViewBlockWriter | ZarrViewBlockWriter:
     cohort_manifest = load_cohort_manifest(path)
     backend = _normalize_cohort_backend(str(cohort_manifest.get("backend", "npy")))
@@ -840,6 +910,9 @@ def create_view_store(
     view_dir = cohort_view_dir(path, key)
     os.makedirs(view_dir, exist_ok=True)
     rows = _view_column_rows(sample_ids, bundle_paths, platforms, source_paths, input_tags, block_size)
+    if count_sources is not None:
+        for row, source in zip(rows, count_sources, strict=True):
+            row["count_source"] = source
     _write_columns_tsv(os.path.join(view_dir, VIEW_COLUMNS), rows)
     _write_view_manifest(
         view_dir,
@@ -864,6 +937,7 @@ def append_view_columns(
     platforms: list[str],
     source_paths: list[str],
     input_tags: list[str],
+    count_sources: list[str] | None = None,
 ) -> tuple[NpyViewBlockWriter | ZarrViewBlockWriter, int]:
     cohort_manifest = load_cohort_manifest(path)
     backend = _normalize_cohort_backend(str(cohort_manifest.get("backend", "npy")))
@@ -888,6 +962,9 @@ def append_view_columns(
         columns["input_tag"] + list(input_tags),
         block_size,
     )
+    if count_sources is not None:
+        for row, source in zip(rows, columns["count_source"] + count_sources, strict=True):
+            row["count_source"] = source
     _write_columns_tsv(os.path.join(cohort_view_dir(path, key), VIEW_COLUMNS), rows)
     if backend == "zarr":
         writer: NpyViewBlockWriter | ZarrViewBlockWriter = ZarrViewBlockWriter(
@@ -941,8 +1018,9 @@ def decode_cohort_scalar(value: np.uint16) -> tuple[float, float]:
 
 
 class NpyBlockMatrixReader:
-    def __init__(self, path: str, key: TrackKey):
-        self.path = path
+    def __init__(self, path: str, key: TrackKey, *, counts: bool = False):
+        self.path = os.path.join(path, "counts") if counts else path
+        self.dtype = np.uint64 if counts else np.uint16
         self.key = key
         self.view_dir = cohort_view_dir(path, key)
         self.manifest = load_view_manifest(path, key)
@@ -967,20 +1045,13 @@ class NpyBlockMatrixReader:
         return self.cache.get(_block_path(self.path, self.key, chrom, block_idx), mode="r")
 
     def _read_chrom_raw(self, chrom: str, lo: int, hi: int) -> np.ndarray:
-        parts: list[np.ndarray] = []
+        out = np.zeros((hi - lo, self.n_samples), dtype=self.dtype)
         for block_idx in range(self.n_blocks):
             cols = self._block_cols(block_idx)
-            if cols <= 0:
-                continue
-            block_path = _block_path(self.path, self.key, chrom, block_idx)
-            if os.path.exists(block_path):
-                arr = self._open_block(chrom, block_idx)
-                parts.append(np.asarray(arr[lo:hi, :cols], dtype=np.uint16))
-            else:
-                parts.append(np.zeros((hi - lo, cols), dtype=np.uint16))
-        if not parts:
-            return np.empty((hi - lo, 0), dtype=np.uint16)
-        return np.concatenate(parts, axis=1)
+            if cols and os.path.exists(_block_path(self.path, self.key, chrom, block_idx)):
+                start = block_idx * self.block_size
+                out[:, start:start + cols] = self._open_block(chrom, block_idx)[lo:hi, :cols]
+        return out
 
     def _read_raw(self, rows) -> np.ndarray:
         if isinstance(rows, slice):
@@ -995,11 +1066,11 @@ class NpyBlockMatrixReader:
                     continue
                 parts.append(self._read_chrom_raw(chrom, lo - int(chrom_start), hi - int(chrom_start)))
             if not parts:
-                return np.empty((0, self.n_samples), dtype=np.uint16)
+                return np.empty((0, self.n_samples), dtype=self.dtype)
             return np.concatenate(parts, axis=0)
 
         row_idx = np.asarray(rows, dtype=np.int64)
-        out = np.empty((row_idx.shape[0], self.n_samples), dtype=np.uint16)
+        out = np.empty((row_idx.shape[0], self.n_samples), dtype=self.dtype)
         for chrom, chrom_start, chrom_end in zip(self.chroms, self.chrom_offsets, self.chrom_ends, strict=False):
             mask = (row_idx >= int(chrom_start)) & (row_idx < int(chrom_end))
             if not np.any(mask):
@@ -1013,9 +1084,9 @@ class NpyBlockMatrixReader:
                 block_path = _block_path(self.path, self.key, chrom, block_idx)
                 if os.path.exists(block_path):
                     arr = self._open_block(chrom, block_idx)
-                    parts.append(np.asarray(arr[local, :cols], dtype=np.uint16))
+                    parts.append(np.asarray(arr[local, :cols], dtype=self.dtype))
                 else:
-                    parts.append(np.zeros((local.shape[0], cols), dtype=np.uint16))
+                    parts.append(np.zeros((local.shape[0], cols), dtype=self.dtype))
             out[mask, :] = np.concatenate(parts, axis=1)
         return out
 
@@ -1040,8 +1111,9 @@ class NpyBlockMatrixReader:
 
 
 class ZarrBlockMatrixReader:
-    def __init__(self, path: str, key: TrackKey):
-        self.path = path
+    def __init__(self, path: str, key: TrackKey, *, counts: bool = False):
+        self.path = os.path.join(path, "counts") if counts else path
+        self.dtype = np.uint64 if counts else np.uint16
         self.key = key
         self.view_dir = cohort_view_dir(path, key)
         self.manifest = load_view_manifest(path, key)
@@ -1076,15 +1148,15 @@ class ZarrBlockMatrixReader:
 
     def _read_chrom_raw(self, chrom: str, lo: int, hi: int) -> np.ndarray:
         if hi <= lo:
-            return np.empty((0, self.n_samples), dtype=np.uint16)
+            return np.empty((0, self.n_samples), dtype=self.dtype)
         arr = self._open_chrom(chrom)
         if arr is None:
-            return np.zeros((hi - lo, self.n_samples), dtype=np.uint16)
+            return np.zeros((hi - lo, self.n_samples), dtype=self.dtype)
         available_cols = min(int(arr.shape[1]), self.n_samples)
-        payload = np.asarray(arr[lo:hi, :available_cols], dtype=np.uint16)
+        payload = np.asarray(arr[lo:hi, :available_cols], dtype=self.dtype)
         if available_cols == self.n_samples:
             return payload
-        out = np.zeros((hi - lo, self.n_samples), dtype=np.uint16)
+        out = np.zeros((hi - lo, self.n_samples), dtype=self.dtype)
         out[:, :available_cols] = payload
         return out
 
@@ -1101,11 +1173,11 @@ class ZarrBlockMatrixReader:
                     continue
                 parts.append(self._read_chrom_raw(chrom, lo - int(chrom_start), hi - int(chrom_start)))
             if not parts:
-                return np.empty((0, self.n_samples), dtype=np.uint16)
+                return np.empty((0, self.n_samples), dtype=self.dtype)
             return np.concatenate(parts, axis=0)
 
         row_idx = np.asarray(rows, dtype=np.int64)
-        out = np.empty((row_idx.shape[0], self.n_samples), dtype=np.uint16)
+        out = np.empty((row_idx.shape[0], self.n_samples), dtype=self.dtype)
         for chrom, chrom_start, chrom_end in zip(self.chroms, self.chrom_offsets, self.chrom_ends, strict=False):
             mask = (row_idx >= int(chrom_start)) & (row_idx < int(chrom_end))
             if not np.any(mask):
@@ -1113,11 +1185,11 @@ class ZarrBlockMatrixReader:
             local = (row_idx[mask] - int(chrom_start)).astype(np.int64, copy=False)
             arr = self._open_chrom(chrom)
             if arr is None:
-                out[mask, :] = np.zeros((local.shape[0], self.n_samples), dtype=np.uint16)
+                out[mask, :] = np.zeros((local.shape[0], self.n_samples), dtype=self.dtype)
             else:
                 available_cols = min(int(arr.shape[1]), self.n_samples)
                 out[mask, :] = 0
-                out[mask, :available_cols] = np.asarray(arr[local, :available_cols], dtype=np.uint16)
+                out[mask, :available_cols] = np.asarray(arr[local, :available_cols], dtype=self.dtype)
         return out
 
     def get_block(self, rows) -> np.ndarray:
@@ -1161,49 +1233,49 @@ def load_view_uint16_matrix(path: str, key: TrackKey) -> np.ndarray:
         reader.close()
 
 
+def read_view_counts(path: str, key: TrackKey, rows) -> tuple[np.ndarray, np.ndarray]:
+    """Read X and N for reference rows in the methylation view's column order. N=0 marks missing."""
+    if not load_cohort_manifest(path).get("count_encoding"):
+        raise ValueError("This cohort has no paired read counts")
+    cls = ZarrBlockMatrixReader if cohort_backend(path) == "zarr" else NpyBlockMatrixReader
+    reader = cls(path, key, counts=True)
+    try:
+        if not isinstance(rows, slice):
+            rows = np.atleast_1d(rows)
+            if (rows.ndim != 1 or (rows.size and rows.dtype.kind not in "iu")
+                    or np.any(rows < 0) or np.any(rows >= reader.n_rows)):
+                raise IndexError("Expected a slice or valid integer CpG row indices")
+        return unpack_counts(reader._read_raw(rows))
+    finally:
+        reader.close()
+
+
 def query_cohort_point(path: str, key: TrackKey, sample_id: str, chrom: str, pos0: int) -> dict | None:
-    columns = load_view_columns(path, key)
-    if sample_id not in columns["sample_id"]:
+    result = query_cohort_range(path, key, sample_id, chrom, pos0, pos0)
+    if not result["records"]:
         return None
-    sample_idx = columns["sample_id"].index(sample_id)
-    chroms, chrom_offsets, pos_all = load_cohort_index(path)
-    bounds = _index_chrom_bounds(chroms, chrom_offsets, pos_all, chrom)
-    if bounds is None:
+    record = result.pop("records")[0]
+    if record.get("value_fraction") is None:
         return None
-    start, end = bounds
-    chrom_pos = pos_all[start:end]
-    j = np.searchsorted(chrom_pos, np.uint32(pos0), side="left")
-    if j >= chrom_pos.shape[0] or int(chrom_pos[j]) != pos0:
-        return None
-    backend = cohort_backend(path)
+    for field in ("count", "start_pos0", "end_pos0"):
+        result.pop(field)
+    return {**result, **record}
+
+
+def _cohort_column_slice(path, key, chrom, columns, sample_idx, lo, hi, backend, dtype):
     if backend == "zarr":
-        store_path = _zarr_matrix_path(path, key, chrom)
-        if os.path.isdir(store_path):
+        store = _zarr_matrix_path(path, key, chrom)
+        if os.path.isdir(store):
             zarr, _, _ = _import_zarr_runtime()
-            arr = zarr.open(store_path, mode="r")
-            raw = np.uint16(arr[int(j), int(sample_idx)])
-        else:
-            raw = COHORT_VALUE_MISSING
+            arr = zarr.open(store, mode="r")
+            if sample_idx < arr.shape[1]:
+                return np.asarray(arr[lo:hi, sample_idx], dtype=dtype)
     else:
-        block_idx = int(columns["block_idx"][sample_idx])
-        col_idx = int(columns["col_idx"][sample_idx])
-        block_path = _block_path(path, key, chrom, block_idx)
-        if os.path.exists(block_path):
-            arr = np.load(block_path, mmap_mode="r")
-            raw = np.uint16(arr[int(j), col_idx])
-        else:
-            raw = COHORT_VALUE_MISSING
-    value_fraction, value_percent = decode_cohort_scalar(raw)
-    return {
-        "sample_id": sample_id,
-        "track": key.name(),
-        "chrom": chrom,
-        "pos0": pos0,
-        "value_fraction": value_fraction,
-        "value_percent": value_percent,
-        "source_path": columns["source_path"][sample_idx],
-        "input_tag": columns["input_tag"][sample_idx],
-    }
+        store = _block_path(path, key, chrom, columns["block_idx"][sample_idx])
+        if os.path.exists(store):
+            arr = np.load(store, mmap_mode="r")
+            return arr[lo:hi, columns["col_idx"][sample_idx]]
+    return np.zeros(hi - lo, dtype)
 
 
 def query_cohort_range(path: str, key: TrackKey, sample_id: str, chrom: str, start_pos0: int, end_pos0: int) -> dict:
@@ -1240,27 +1312,23 @@ def query_cohort_range(path: str, key: TrackKey, sample_id: str, chrom: str, sta
     lo = int(np.searchsorted(chrom_pos, np.uint32(start_pos0), side="left"))
     hi = int(np.searchsorted(chrom_pos, np.uint32(end_pos0), side="right"))
     backend = cohort_backend(path)
-    if backend == "zarr":
-        store_path = _zarr_matrix_path(path, key, chrom)
-        if os.path.isdir(store_path):
-            zarr, _, _ = _import_zarr_runtime()
-            arr = zarr.open(store_path, mode="r")
-            raw_values = np.asarray(arr[lo:hi, int(sample_idx)], dtype=np.uint16)
-        else:
-            raw_values = np.full(max(hi - lo, 0), COHORT_VALUE_MISSING, dtype=np.uint16)
-    else:
-        block_idx = int(columns["block_idx"][sample_idx])
-        col_idx = int(columns["col_idx"][sample_idx])
-        block_path = _block_path(path, key, chrom, block_idx)
-        if os.path.exists(block_path):
-            arr = np.load(block_path, mmap_mode="r")
-            raw_values = np.asarray(arr[lo:hi, col_idx], dtype=np.uint16)
-        else:
-            raw_values = np.full(max(hi - lo, 0), COHORT_VALUE_MISSING, dtype=np.uint16)
+    args = (key, chrom, columns, sample_idx, int(lo), int(hi), backend)
+    raw_values = _cohort_column_slice(path, *args, np.uint16)
+    paired = "count_source" in columns
+    if paired:
+        raw = _cohort_column_slice(os.path.join(path, "counts"), *args, np.uint64)
+        if not np.array_equal(raw != 0, raw_values != 0):
+            raise ValueError(f"Call/count mask mismatch in {path}, {key.name()}, {chrom}")
+        methylated, coverage = unpack_counts(raw)
     records = []
-    for pos, raw in zip(chrom_pos[lo:hi], raw_values, strict=False):
-        value_fraction, value_percent = decode_cohort_scalar(np.uint16(raw))
-        records.append({"pos0": int(pos), "value_fraction": value_fraction, "value_percent": value_percent})
+    for i, (pos, value) in enumerate(zip(chrom_pos[lo:hi], raw_values, strict=True)):
+        fraction, percent = decode_cohort_scalar(value)
+        record = {"pos0": int(pos), "value_fraction": fraction, "value_percent": percent}
+        if paired:
+            record.update(methylated_reads=int(methylated[i]), coverage=int(coverage[i]))
+            if not coverage[i]:
+                record.update(value_fraction=None, value_percent=None, methylated_reads=None, coverage=None)
+        records.append(record)
     return {
         "sample_id": sample_id,
         "track": key.name(),
@@ -1269,6 +1337,7 @@ def query_cohort_range(path: str, key: TrackKey, sample_id: str, chrom: str, sta
         "end_pos0": end_pos0,
         "source_path": columns["source_path"][sample_idx],
         "input_tag": columns["input_tag"][sample_idx],
+        **({"count_source": columns["count_source"][sample_idx]} if paired else {}),
         "count": len(records),
         "records": records,
     }
